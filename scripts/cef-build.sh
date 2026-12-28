@@ -25,7 +25,7 @@
 #   save-objects            pack the objects for the next build (last job)
 #   tag                     tag the run's commit with <CEF_VERSION>-<REVISION>, for its release
 #   publish                 upload the distributions of DIST_DIR to their release
-#   cleanup                 delete the run's build trees and older objects
+#   cleanup                 delete the run's build trees
 #
 # A build starts from the objects of the last one of the same platform and CEF
 # branch, when there is one: its output directory, and the list of its sources
@@ -121,6 +121,7 @@ load_version() {
 
 PY=python3
 BUILD_TARGETS=(cefclient) # make_distrib.py takes the framework or the libraries from cefclient's output
+FIRST_TARGETS=() # what build makes before BUILD_TARGETS, to fail early
 
 # Installs what the runner lacks and frees disk space (prepare, every job).
 platform_prepare() { :; }
@@ -257,6 +258,7 @@ fetch() {
   grep -q 'ffmpeg_branding *= *"Chrome"' "$OUT/args.gn" || fail "args.gn lacks ffmpeg_branding = \"Chrome\"."
   check_configured_codecs
   check_gn_args
+  check_profiles
 
   # Once everything that writes into the sources has run (CEF's patches, its
   # generated files): the unchanged files get back the times they had when
@@ -292,7 +294,7 @@ check_applied_patches() {
   local file
   for file in "$ROOT"/patches/*.patch; do
     patch -R -p1 --fuzz=0 --dry-run -s -f -d "$SRC" < "$file" ||
-      fail "The unpacked tree does not have patches/$(basename "$file"): build without resume_run."
+      fail "The tree does not have patches/$(basename "$file"): build without resume_run."
     echo "In the tree: $(basename "$file")"
   done
 }
@@ -358,7 +360,7 @@ restore_objects() {
 # and spare what depends on them (restat).
 count_steps() {
   local plan="${RUNNER_TEMP:-/tmp}/ninja-plan.txt" explain="${RUNNER_TEMP:-/tmp}/ninja-explain.txt" steps
-  if ! "$NINJA" -C "$OUT" -n -d explain "${BUILD_TARGETS[@]}" > "$plan" 2> "$explain"; then
+  if ! "$NINJA" -C "$OUT" -n -d explain ${FIRST_TARGETS[@]+"${FIRST_TARGETS[@]}"} "${BUILD_TARGETS[@]}" > "$plan" 2> "$explain"; then
     grep -v '^ninja explain: ' "$explain" | tail -n 20
     fail "ninja's dry run failed."
   fi
@@ -414,6 +416,18 @@ build() {
   fi
   echo "Building for at most $(( budget / 60 )) minutes. Disk: $(disk)"
 
+  if (( ${#FIRST_TARGETS[@]} > 0 )); then
+    timeout --kill-after=600 "$budget" env NINJA_STATUS="[first %p %f/%t %e] " \
+      "$NINJA" -C "$OUT" -j "$(platform_cpus)" "${FIRST_TARGETS[@]}" || rc=$?
+    if (( rc == 124 )); then
+      output status=running
+      return
+    fi
+    (( rc == 0 )) || fail "ninja failed with exit code $rc on ${FIRST_TARGETS[*]}."
+    budget=$(( stop - $(date +%s) ))
+    (( budget > 0 )) || budget=1
+  fi
+
   # Ninja carries on by design: stopped, the next job's ninja redoes only the
   # steps that did not finish. A watchdog stops it when the time is up.
   NINJA_STATUS="[%p %f/%t %e] " "$NINJA" -C "$OUT" -j "$(platform_cpus)" "${BUILD_TARGETS[@]}" &
@@ -465,6 +479,19 @@ check_gn_args() {
   done
 }
 
+# Checks that the compile commands use Chromium's PGO profile, and mksnapshot
+# V8's: without its file, V8 builds the builtins as if there were none.
+check_profiles() {
+  local profile="v8/tools/builtins-pgo/profiles/x64.profile"
+  if [[ "${CEF_PGO:-true}" != true ]]; then return; fi
+  grep -rqsE --include='*.ninja' 'fprofile-use=[^ ]*\.profdata' "$OUT/obj/v8" ||
+    fail "The compile commands do not use a PGO profile."
+  echo "Configured: $(grep -rhosE --include='*.ninja' -m 1 'fprofile-use=[^ ]*\.profdata' "$OUT/obj/v8" | sort -u | head -n 1)"
+  [[ -s "$SRC/$profile" ]] || fail "No $profile: V8's profiles were not downloaded."
+  grep -rqsF --include='*.ninja' "$profile" "$OUT/obj/v8" || fail "mksnapshot does not use $profile."
+  echo "Configured: $profile"
+}
+
 # Checks that the CODEC_SOURCES were compiled. Their objects are the proof that
 # the codecs are in the binary, whatever its symbols were stripped of.
 check_codecs() {
@@ -489,7 +516,7 @@ check_binary() {
   LC_ALL=C readelf -hW "$library" | grep 'Machine: *AArch64' || fail "libcef.so is not for AArch64."
   nm "$library" | awk '{ print $NF }' > "$symbols"
   for symbol in '^ff_h264_decoder$' '^ff_aac_decoder$' \
-    'H265VaapiVideoDecoderDelegate.*SubmitDecode' 'VaapiVideoDecoder6Create'; do
+    'N5media29H265VaapiVideoDecoderDelegate' 'N5media17VaapiVideoDecoder'; do
     grep -qE "$symbol" "$symbols" || fail "libcef.so has no symbol $symbol."
     echo "Linked: $symbol"
   done
@@ -514,7 +541,10 @@ distrib() {
   (cd "$SRC/cef/tools" && CEF_ARCHIVE_FORMAT=tar.bz2 "$PY" make_distrib.py \
     --output-dir="$out" --ninja-build "$ARCH_FLAG" --minimal --no-symbols --no-docs)
   [[ -f "$out/$DIST_NAME.tar.bz2" ]] || fail "Expected $DIST_NAME.tar.bz2, got: $(ls "$out")"
-  # In the packed library itself, which is what gets published.
+  # In the sources that ninja has just built from, then in the packed library
+  # itself, which is what gets published: ThinLTO may have inlined what the
+  # second check looks for.
+  check_applied_patches
   tar_cmd -C "$out" -xjf "$out/$DIST_NAME.tar.bz2" "$DIST_NAME/Release/libcef.so"
   "$PY" "$ROOT/scripts/check-patches.py" "$out/$DIST_NAME/Release/libcef.so" "$ROOT"/patches/*.patch ||
     fail "The distribution lacks a patch: not publishing it."
@@ -653,7 +683,9 @@ publish() {
 
   notes="CEF $version（linuxarm64，minimal），从源码编译，带官方包不含的 H.264、AAC、HEVC。与 CEF 官方无关。
 
-第 ${REVISION#p} 版补丁，比原版源码多打了：
+第 ${REVISION#p} 版。编译时打开了 PGO、ThinLTO 和 V8 内建函数优化（官方 linuxarm64 包没开）。
+
+比原版源码多打了：
 $patches
 
 同一 CEF 版本的其他 Release 文件名相同、内容不同，以标签和 SHA-256 区分。
@@ -713,17 +745,13 @@ find_objects() {
   output "run=$run"
 }
 
-# Deletes this run's build trees, and the objects that other runs saved once this
-# run has uploaded its own.
+# Deletes this run's build trees. The objects of other runs stay until they
+# expire: a build with their GN args can still start from them.
 cleanup() {
   local id ids
   ids="$(mktemp)"
   gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts" \
     --jq '.artifacts[] | select(.name | startswith("cef-state-")) | .id' > "$ids"
-  if [[ -n "$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?name=$OBJECTS_NAME" --jq '.artifacts[].id')" ]]; then
-    gh api --paginate "repos/$GITHUB_REPOSITORY/actions/artifacts?name=$OBJECTS_NAME&per_page=100" \
-      --jq ".artifacts[] | select(.workflow_run.id != $GITHUB_RUN_ID) | .id" >> "$ids"
-  fi
   while read -r id; do
     gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/artifacts/$id"
     echo "Deleted artifact $id"

@@ -5,9 +5,12 @@ of patches/ are compiled in.
     check-patches.py <libcef.so> <name.patch>...
 
 Each patch has a check below, on which functions the patched function calls. A
-patch without a check, a function that is not found or calls that are not as
-expected all fail: when a new Chromium changes the code around a patch, look at
-the function and update the check rather than drop it.
+patch without a check, or calls that only the unpatched function makes, fail:
+when a new Chromium changes the code around a patch, look at the function and
+update the check rather than drop it.
+
+ThinLTO inlines across files, so a function or a call may be missing though the
+patch is in. That is said, and does not fail: cef-build.sh checks the sources too.
 """
 
 import mmap
@@ -49,11 +52,14 @@ class Library:
             self.names.setdefault(address, []).append(text)
 
     def calls(self, prefix):
-        """The names of what the one function whose name starts so calls (bl, b)."""
-        found = [f for f in self.functions if f[0].startswith(prefix)]
-        if len(found) != 1:
-            sys.exit("::error::%d functions %s*, expected one." % (len(found), prefix))
-        _, address, size, index = found[0]
+        """The names of what the functions whose name starts so call (bl, b), its
+        cold part included; None when there is no such function."""
+        found = {f[1:] for f in self.functions if f[0].startswith(prefix)}
+        if not found:
+            return None
+        return [name for function in sorted(found) for name in self.calls_of(*function)]
+
+    def calls_of(self, address, size, index):
         section = self.sections[index]
         start = section[4] + address - section[3]
         called = []
@@ -73,17 +79,21 @@ def bt709(library):
     # Unpatched, it asks for the range twice: before it picks BT.709, which the
     # patch removes, and to set the range itself.
     calls = library.calls("_ZN2ui22NativePixmapEGLBinding26InitializeFromNativePixmapE")
+    if calls is None:
+        return True, "InitializeFromNativePixmap is inlined, nothing to see"
     count = sum("_ZNK3gfx10ColorSpace10GetRangeIDEv" in c for c in calls)
-    return count == 1, "InitializeFromNativePixmap calls GetRangeID %d time(s), expected 1" % count
+    return count <= 1, "InitializeFromNativePixmap calls GetRangeID %d time(s), expected 1, or 0 when inlined" % count
 
 
 def folder_upload(library):
     # Patched, the dialog is unreachable and the files go straight on.
     calls = library.calls("_ZN16FileSelectHelper10OnListDoneE")
+    if calls is None:
+        return True, "OnListDone is inlined, nothing to see"
     dialog = sum("CreateConfirmationDialog" in c or "ShowTabModal" in c for c in calls)
     direct = sum("PerformContentAnalysisIfNeeded" in c for c in calls)
-    return dialog == 0 and direct > 0, (
-        "OnListDone calls the dialog %d time(s), expected 0, and PerformContentAnalysisIfNeeded %d, expected 1 or more"
+    return dialog == 0, (
+        "OnListDone calls the dialog %d time(s), expected 0, and PerformContentAnalysisIfNeeded %d, expected 1 or more, or 0 when inlined"
         % (dialog, direct))
 
 

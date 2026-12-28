@@ -13,15 +13,19 @@ ARCH_ENV=CEF_ENABLE_ARM64
 # (Chromium's hooks install it on an x64 machine anyway).
 CEF_INSTALL_SYSROOT=amd64,arm64
 
-# As the official Linux arm64 builds: without ThinLTO, and without PGO profiles
-# (which also spares fetch their download).
-CEF_PGO=false
+# Unlike CEF's official Linux arm64 builds: with ThinLTO, Chromium's PGO profile
+# and V8's profile of its builtins, as Chromium itself builds for Linux arm64
+# (its builder linux-arm64-official sets is_official_build and target_cpu only).
+# Both profiles were recorded on x64: Chromium has none for Linux arm64
+# (build/config/compiler/pgo/BUILD.gn takes linux.pgo.txt for every CPU), and V8
+# uses its x64 one for arm64 (v8/BUILD.gn).
 # VA-API and HEVC are Chromium's defaults on Linux arm64 with proprietary_codecs;
 # set all the same, so that a change of default does not go unnoticed.
-LINUX_GN_DEFINES="use_thin_lto=false use_vaapi=true enable_platform_hevc=true enable_hevc_parser_and_hw_decoder=true"
+LINUX_GN_DEFINES="use_thin_lto=true chrome_pgo_phase=2 v8_enable_builtins_optimization=true use_vaapi=true enable_platform_hevc=true enable_hevc_parser_and_hw_decoder=true"
 
 # What fetch checks that gn settled on (check_gn_args).
-CHECKED_ARGS=(use_vaapi=true enable_platform_hevc=true
+CHECKED_ARGS=(use_thin_lto=true chrome_pgo_phase=2 v8_enable_builtins_optimization=true
+  use_vaapi=true enable_platform_hevc=true
   enable_hevc_parser_and_hw_decoder=true platform_has_optional_hevc_decode_support=true
   proprietary_codecs=true is_official_build=true)
 
@@ -37,6 +41,9 @@ export DEBIAN_FRONTEND=noninteractive
 # headers it includes. cefsimple builds libcef.so all the same, which
 # make_distrib.py takes, with chrome-sandbox.
 BUILD_TARGETS=(cefsimple chrome_sandbox)
+# V8's snapshot first: mksnapshot aborts when the profile of the builtins does not
+# match them, which is better known after an hour than after a day.
+FIRST_TARGETS=(gen/v8/embedded.S)
 
 # The disk with the most room, which platform_prepare chooses in every job and
 # hands to the next steps through GITHUB_ENV.
@@ -48,6 +55,7 @@ platform_gn_defines() { echo "use_sysroot=true is_cfi=false${LINUX_GN_DEFINES:+ 
 
 platform_prepare() {
   free_disk_linux
+  add_swap
   use_roomiest_disk
   if ! command -v zstd > /dev/null; then
     sudo apt-get update -q
@@ -75,6 +83,16 @@ free_disk_linux() {
   done
   # The swap stays: the ThinLTO link of libcef.so needs it on a 16 GB runner.
   sudo docker image prune --all --force > /dev/null 2>&1 || true
+}
+
+# On top of the image's few GB, for the ThinLTO link of libcef.so. At best.
+add_swap() {
+  local file=/cef-swap
+  if [[ ! -e "$file" ]]; then
+    sudo fallocate -l 16G "$file" && sudo chmod 600 "$file" &&
+      sudo mkswap "$file" > /dev/null && sudo swapon "$file" || echo "::warning::No more swap."
+  fi
+  free -h
 }
 
 # The tree goes to /mnt when it has more room than /, which keeps / for the
