@@ -147,7 +147,7 @@ jobs:
         run: scripts/cef-build.sh check-binary
 
       - &distrib
-        name: Make the minimal distribution
+        name: Make the minimal distribution, and check that the patches are in it
         if: steps.build.outputs.status == 'finished'
         run: scripts/cef-build.sh distrib
 

@@ -19,10 +19,11 @@
 #   build                   run ninja until the job's time is nearly up
 #   check-codecs            check that FFmpeg's H.264 and AAC decoders were compiled
 #   check-binary            check the codecs, CPU and page alignment of what was linked
-#   distrib                 make cef_binary_<version>_<platform>_minimal.tar.bz2
+#   distrib                 make cef_binary_<version>_<platform>_minimal.tar.bz2, and check
+#                           that the patches of patches/ are in it
 #   save                    pack the tree for the next job
 #   save-objects            pack the objects for the next build (last job)
-#   tag                     tag the run's commit with CEF_VERSION, for its release
+#   tag                     tag the run's commit with <CEF_VERSION>-<REVISION>, for its release
 #   publish                 upload the distributions of DIST_DIR to their release
 #   cleanup                 delete the run's build trees and older objects
 #
@@ -38,6 +39,8 @@
 #   PLATFORM               the platform, a file of scripts/platforms without its .sh
 #                          (every stage but tag and publish)
 #   CEF_VERSION            as in the official archive names; the file CEF_VERSION when empty
+#   REVISION               what sets apart the builds of one CEF_VERSION (p1), in the
+#                          release's tag; the file REVISION when empty
 #   CEF_BRANCH, CEF_COMMIT read from CEF_VERSION when empty
 #   GN_DEFINES_EXTRA       GN args added after the others, which they override
 #   CEF_PGO                "false" to build without Chromium's PGO profiles
@@ -100,6 +103,9 @@ load_version() {
   # ... and its versions after the commit ("+g62e98ba+").
   commit="${CEF_VERSION#*+g}"
   CEF_COMMIT="${CEF_COMMIT:-${commit%%+*}}"
+  REVISION="${REVISION:-$(tr -d '[:space:]' < "$ROOT/REVISION")}"
+  [[ $REVISION =~ ^p[0-9]+$ ]] || fail "REVISION '$REVISION' is not p and a number (p1)."
+  RELEASE_TAG="$CEF_VERSION-$REVISION"
 }
 
 # ---------------------------------------------------------------------------
@@ -189,6 +195,7 @@ gn_defines() {
 
 print_config() {
   echo "CEF:        $CEF_VERSION"
+  echo "Release:    $RELEASE_TAG"
   echo "Branch:     $CEF_BRANCH"
   echo "Commit:     $CEF_COMMIT"
   echo "Platform:   $PLATFORM"
@@ -198,6 +205,7 @@ print_config() {
   echo "Archive:    $DIST_NAME.tar.bz2"
   echo "GN_DEFINES: $(gn_defines)"
   echo "Objects:    $OBJECTS_NAME"
+  echo "Patches:    $(cd "$ROOT/patches" && echo *.patch)"
 }
 
 prepare() {
@@ -233,6 +241,7 @@ fetch() {
   [[ "$actual" == "$CEF_VERSION" ]] || fail "The checkout is CEF $actual, not $CEF_VERSION."
 
   platform_after_checkout
+  apply_patches
 
   # The output directory of the last build, which gn gen updates below.
   local objects=false
@@ -264,6 +273,28 @@ fetch() {
   if [[ "${STOP_AFTER_FETCH:-}" == true ]]; then
     fail "Stopping before the build, as STOP_AFTER_FETCH asks."
   fi
+}
+
+# Applies patches/*.patch to Chromium's sources, before CEF applies its own. The
+# lines around a change must match exactly, though they may have moved.
+apply_patches() {
+  local file
+  for file in "$ROOT"/patches/*.patch; do
+    patch -N -p1 --fuzz=0 --no-backup-if-mismatch -d "$SRC" < "$file" ||
+      fail "patches/$(basename "$file") does not apply to Chromium $CHROMIUM_VERSION: see README, 补丁打不上."
+    echo "Applied: $(basename "$file")"
+  done
+}
+
+# Checks that the tree of another job has the patches: a run can carry on from
+# the tree of a run of before a patch was added.
+check_applied_patches() {
+  local file
+  for file in "$ROOT"/patches/*.patch; do
+    patch -R -p1 --fuzz=0 --dry-run -s -f -d "$SRC" < "$file" ||
+      fail "The unpacked tree does not have patches/$(basename "$file"): build without resume_run."
+    echo "In the tree: $(basename "$file")"
+  done
 }
 
 # Runs gn again, now that source-times.py gave back their times to the sources.
@@ -483,6 +514,10 @@ distrib() {
   (cd "$SRC/cef/tools" && CEF_ARCHIVE_FORMAT=tar.bz2 "$PY" make_distrib.py \
     --output-dir="$out" --ninja-build "$ARCH_FLAG" --minimal --no-symbols --no-docs)
   [[ -f "$out/$DIST_NAME.tar.bz2" ]] || fail "Expected $DIST_NAME.tar.bz2, got: $(ls "$out")"
+  # In the packed library itself, which is what gets published.
+  tar_cmd -C "$out" -xjf "$out/$DIST_NAME.tar.bz2" "$DIST_NAME/Release/libcef.so"
+  "$PY" "$ROOT/scripts/check-patches.py" "$out/$DIST_NAME/Release/libcef.so" "$ROOT"/patches/*.patch ||
+    fail "The distribution lacks a patch: not publishing it."
   mv "$out/$DIST_NAME.tar.bz2" "$DIST_DIR/"
   cp "$OUT/args.gn" "$DIST_DIR/$DIST_NAME.args.gn"
   (cd "$DIST_DIR" && sha256 "$DIST_NAME.tar.bz2" > "$DIST_NAME.tar.bz2.sha256")
@@ -504,6 +539,7 @@ save() {
 restore() {
   unpack "$STATE_DIR" cef "$(dirname "$WORK")" || fail "Could not unpack the tree."
   [[ -d "$OUT" ]] || fail "The unpacked tree has no $OUT."
+  check_applied_patches
   platform_after_checkout
   echo "Disk: $(disk)"
 }
@@ -561,7 +597,17 @@ unpack() {
   fi
 }
 
-# Tags the commit of this run with CEF_VERSION, the tag of its release, unless
+# Succeeds when the release RELEASE_TAG is there and this run made it (a job run
+# again); fails the stage when another run did: what is published never changes,
+# since those who use it pin its SHA-256.
+own_release() {
+  local body
+  body="$(gh release view "$RELEASE_TAG" --json body --jq .body 2> /dev/null)" || return 1
+  [[ "$body" == *"/actions/runs/$GITHUB_RUN_ID" ]] ||
+    fail "The release $RELEASE_TAG is out already and is not replaced: raise REVISION (p1 -> p2)."
+}
+
+# Tags the commit of this run with RELEASE_TAG, the tag of its release, unless
 # that tag is there already. GitHub refuses the GITHUB_TOKEN a tag on a commit
 # whose workflows differ from those of the default branch's head, which the
 # commit of a run becomes when a workflow changes in the day and a half that the
@@ -569,38 +615,48 @@ unpack() {
 # on it. The build goes on without it, which leaves the release to make by hand.
 tag_version() {
   local repo="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
-  if [[ -n "$(git ls-remote "$repo" "refs/tags/$CEF_VERSION")" ]]; then
-    if gh release view "$CEF_VERSION" > /dev/null 2>&1; then
-      echo "The release $CEF_VERSION is there already: its files will be replaced."
+  if [[ -n "$(git ls-remote "$repo" "refs/tags/$RELEASE_TAG")" ]]; then
+    if own_release; then
+      echo "This run made the release $RELEASE_TAG already: its files will be replaced."
     else
       # Left by a run that published nothing: the release is of this commit.
-      gh api -X PATCH "repos/$GITHUB_REPOSITORY/git/refs/tags/$CEF_VERSION" -f sha="$GITHUB_SHA" -F force=true > /dev/null
-      echo "Moved the tag $CEF_VERSION to $GITHUB_SHA."
+      gh api -X PATCH "repos/$GITHUB_REPOSITORY/git/refs/tags/$RELEASE_TAG" -f sha="$GITHUB_SHA" -F force=true > /dev/null
+      echo "Moved the tag $RELEASE_TAG to $GITHUB_SHA."
     fi
-  elif gh api -X POST "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/$CEF_VERSION" -f sha="$GITHUB_SHA" > /dev/null; then
-    echo "Tagged $GITHUB_SHA with $CEF_VERSION."
+  elif gh api -X POST "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/$RELEASE_TAG" -f sha="$GITHUB_SHA" > /dev/null; then
+    echo "Tagged $GITHUB_SHA with $RELEASE_TAG."
   else
-    echo "::warning title=No tag $CEF_VERSION::GitHub refused the tag, which the release of this run needs: push it on $GITHUB_SHA by hand before the last job."
+    echo "::warning title=No tag $RELEASE_TAG::GitHub refused the tag, which the release of this run needs: push it on $GITHUB_SHA by hand before the last job."
   fi
 }
 
 # Creates the release of the distributions in DIST_DIR (one sub-directory per
-# platform there), or adds them to it. Its tag is their CEF version, read from
-# their names: the build may have been given another one than CEF_VERSION.
+# platform there), or adds them to it when this run made it. Its tag is
+# RELEASE_TAG; the files keep the names of the official ones, without REVISION.
 publish() {
-  local files=() file version="" name this notes target
+  local files=() file version="$CEF_VERSION" name this notes target patches=""
   while IFS= read -r file; do files+=("$file"); done < <(find "$DIST_DIR" -type f -name 'cef_binary_*_minimal.*' | sort)
   (( ${#files[@]} > 0 )) || fail "No distributions in $DIST_DIR."
   for file in "${files[@]}"; do
     name="$(basename "$file")"
     this="${name#cef_binary_}"
     this="${this%%_*}"
-    [[ -z "$version" || "$this" == "$version" ]] || fail "Distributions of two versions: $version and $this."
-    version="$this"
+    [[ "$this" == "$version" ]] || fail "Expected distributions of $version, found $this."
     if [[ "$name" == *.sha256 ]]; then (cd "$(dirname "$file")" && sha256 -c "$name"); fi
   done
 
+  # The first line of a patch says what it does.
+  for file in "$ROOT"/patches/*.patch; do
+    patches="$patches
+- \`$(basename "$file")\`：$(head -n 1 "$file")"
+  done
+
   notes="CEF $version（linuxarm64，minimal），从源码编译，带官方包不含的 H.264、AAC、HEVC。与 CEF 官方无关。
+
+第 ${REVISION#p} 版补丁，比原版源码多打了：
+$patches
+
+同一 CEF 版本的其他 Release 文件名相同、内容不同，以标签和 SHA-256 区分。
 
 附 SHA-256、编译时的 \`args.gn\` 和 GitHub 构建证明。核对：
 
@@ -612,24 +668,24 @@ gh attestation verify cef_binary_${version}_linuxarm64_minimal.tar.bz2 --repo $G
 H.264、AAC、HEVC 在许多国家受专利保护，所需许可由使用和分发者自行负责。
 
 构建记录：$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
-  if gh release view "$version" > /dev/null 2>&1; then
-    gh release upload "$version" "${files[@]}" --clobber
-  elif [[ -n "$(git ls-remote "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "refs/tags/$version")" ]]; then
+  if own_release; then
+    gh release upload "$RELEASE_TAG" "${files[@]}" --clobber
+  elif [[ -n "$(git ls-remote "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "refs/tags/$RELEASE_TAG")" ]]; then
     # Made by the tag stage when the run started: see tag_version.
-    gh release create "$version" "${files[@]}" --verify-tag \
-      --title "CEF $version linuxarm64（H.264 / AAC / HEVC）" --notes "$notes"
+    gh release create "$RELEASE_TAG" "${files[@]}" --verify-tag \
+      --title "CEF $RELEASE_TAG linuxarm64（H.264 / AAC / HEVC）" --notes "$notes"
   else
     # The commit that the build ran on, not the branch's head now.
     target="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" --jq .head_sha)"
-    gh release create "$version" "${files[@]}" --target "$target" \
-      --title "CEF $version linuxarm64（H.264 / AAC / HEVC）" --notes "$notes"
+    gh release create "$RELEASE_TAG" "${files[@]}" --target "$target" \
+      --title "CEF $RELEASE_TAG linuxarm64（H.264 / AAC / HEVC）" --notes "$notes"
   fi
   # GitHub renames some characters of asset names; "+" must survive. Right
   # after an upload, the API may still list the release without the new assets:
   # a missing one is looked for again a few times before failing.
   local assets missing attempt
   for attempt in 1 2 3 4 5; do
-    assets="$(gh release view "$version" --json assets --jq '.assets[].name')"
+    assets="$(gh release view "$RELEASE_TAG" --json assets --jq '.assets[].name')"
     missing=""
     for file in "${files[@]}"; do
       grep -qxF "$(basename "$file")" <<< "$assets" || { missing="$(basename "$file")"; break; }
@@ -639,7 +695,7 @@ H.264、AAC、HEVC 在许多国家受专利保护，所需许可由使用和分�
     echo "The release does not list $missing yet; looking again in $(( attempt * 5 ))s."
     sleep $(( attempt * 5 ))
   done
-  echo "Published $version"
+  echo "Published $RELEASE_TAG"
 }
 
 # Sets the step output "run" to the run that saved the latest objects of the
@@ -723,7 +779,10 @@ case "$stage" in
     load_version
     run_stage tag_version
     ;;
-  publish) run_stage publish ;;
+  publish)
+    load_version
+    run_stage publish
+    ;;
   *)
     echo "usage: $0 print-config|prepare|find-objects|fetch|restore|build|check-codecs|check-binary|distrib|save|save-objects|cleanup|tag|publish" >&2
     exit 2

@@ -1,0 +1,23 @@
+硬件解码的 BT.709 视频颜色正确（不再按 BT.601 显示）
+
+Chromium 把硬解画面交给 EGL 时，有限范围的 BT.709 也写成 BT.601，为的是与 ChromeOS 的叠加层一致。
+普通桌面 Linux 不走叠加层，颜色因此偏一点。这里照实写成 BT.709。
+
+--- a/ui/ozone/common/native_pixmap_egl_binding.cc
++++ b/ui/ozone/common/native_pixmap_egl_binding.cc
+@@ -160,13 +160,8 @@
+         attrs.push_back(EGL_ITU_REC2020_EXT);
+         break;
+       case gfx::ColorSpace::MatrixID::BT709:
+-        // Full-range frames are not promoted to overlays, so they don't need
+-        // the DRM/KMS BT.601 workaround below.
+-        if (color_space.GetRangeID() == gfx::ColorSpace::RangeID::FULL) {
+-          attrs.push_back(EGL_ITU_REC709_EXT);
+-          break;
+-        }
+-        [[fallthrough]];
++        attrs.push_back(EGL_ITU_REC709_EXT);
++        break;
+       default:
+         attrs.push_back(EGL_ITU_REC601_EXT);
+     }

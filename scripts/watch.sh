@@ -23,7 +23,7 @@ title="CEF 有新版本：$latest"
 body="仓库现在编的是 \`$current\`，官方 linuxarm64 稳定版已到 \`$latest\`。
 cef crate 最新版：\`$crate\`（加号后面是它绑定的 CEF 版本）。
 
-要编的话：改 \`CEF_VERSION\` 并推送，再运行 Build CEF。不会自动编。"
+不会自动编。要编的话，照 README 的「升级 CEF」做。"
 
 if [[ "${DRY_RUN:-}" == true ]]; then printf '%s\n\n%s\n' "$title" "$body"; exit 0; fi
 if gh issue list --state all --limit 200 --json title --jq '.[].title' | grep -qxF "$title"; then

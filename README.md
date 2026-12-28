@@ -11,12 +11,32 @@
 在 [Releases](../../releases) 里，每个版本有三个文件：`cef_binary_<版本>_linuxarm64_minimal.tar.bz2`、它的 `.sha256`，以及编译时的 `.args.gn`。
 
 ```sh
-gh release download '<版本>' --repo lszddzzz/cef-builds
+gh release download '<标签>' --repo lszddzzz/cef-builds
 sha256sum -c cef_binary_*_minimal.tar.bz2.sha256
 gh attestation verify cef_binary_*_minimal.tar.bz2 --repo lszddzzz/cef-builds
 ```
 
 最后一条核对 GitHub 签发的构建证明：这个文件确实由本仓库的 workflow 在 GitHub 的机器上产出。
+
+### 标签的区别
+
+| 标签 | 内容 |
+| --- | --- |
+| `<CEF 版本>` | 只加了编码，源码没有改。只有 `158.0.7+g8900448+chromium-158.0.8127.108` 这一个，早于补丁 |
+| `<CEF 版本>-p1`、`-p2`…… | 加了编码，也打了 [`patches/`](patches) 里的补丁。同一 CEF 版本改了补丁或参数重编，数字加一 |
+
+同一 CEF 版本的几个 Release，**文件名相同、内容不同**，以标签和 SHA-256 区分。发布过的不会被覆盖：标签已经有 Release 时，新的一次运行开头就会失败。
+
+## 补丁
+
+| 文件 | 作用 |
+| --- | --- |
+| [`bt709.patch`](patches/bt709.patch) | 硬件解码的 BT.709 视频颜色正确，不再按 BT.601 显示 |
+| [`folder-upload.patch`](patches/folder-upload.patch) | 选文件夹上传时，不再多弹一次确认框 |
+
+编译前打在 Chromium 源码根上，上下文对不上就立刻失败。打包后再从成品的 `libcef.so` 里反查两个函数实际调用了什么（[`scripts/check-patches.py`](scripts/check-patches.py)），补丁没进去就不发布。
+
+加补丁：放进 `patches/`（第一行写作用，会出现在 Release 说明里），在 `check-patches.py` 的 `CHECKS` 里加一条判据，`REVISION` 加一。
 
 ## 编译参数
 
@@ -36,19 +56,45 @@ gh attestation verify cef_binary_*_minimal.tar.bz2 --repo lszddzzz/cef-builds
 
 ## 怎么编
 
-Actions → **Build CEF** → Run workflow，版本默认取 `CEF_VERSION` 文件。
+Actions → **Build CEF** → Run workflow，几个输入框都留空就行。编什么由两个文件决定：
 
-一个任务最多跑 6 小时，所以编译拆成几段接力：每段编到第 300 分钟停下，把整棵树打包传给下一段，ninja 接着编。从零开始大约 3 到 4 段、14 到 20 小时；留了 8 段。编完发布到 Release。同一分支的小版本更新会复用上次的编译产物（保留 90 天），只重编变了的部分。
+- `CEF_VERSION`：CEF 完整版本号。
+- `REVISION`：同一 CEF 版本的第几次发布，`p1`、`p2`……
 
-### 出错了怎么续
+一个任务最多跑 6 小时，所以编译拆成几段接力：每段编到第 300 分钟停下，把整棵树打包传给下一段，ninja 接着编；留了 8 段。编完自动发布到 Release，标签是 `<CEF_VERSION>-<REVISION>`。
+
+多久：
+
+- 从零开始：上次 3 段、14 小时。
+- 同一分支（版本号倒数第二段相同，如 `8127`）、编译器没换：复用上次的编译产物（保留 90 天），只重编变了的部分，会快很多。要强制从头编就勾 `clean`。
+
+## 升级 CEF
+
+1. 找版本号。**Watch CEF** 每天查一次官方稳定版，有新的会开 issue，标题里就是；也可以到 [官方下载页](https://cef-builds.spotifycdn.com/index.html#linuxarm64) 看 Linux ARM64 的 Stable。要完整的一串，如 `158.0.7+g8900448+chromium-158.0.8127.108`。
+2. 改 `CEF_VERSION` 为新版本号，`REVISION` 改回 `p1`，推送到 `main`。
+3. Actions → **Build CEF** → Run workflow，输入框留空。或者 `gh workflow run build.yml --repo lszddzzz/cef-builds`。
+4. 等十几分钟，看第一段 **Check out and build 01**：「Check out CEF and Chromium, patch and configure」变绿，就是补丁打上、配置通过了。之后不用守着。
+5. 全部变绿后，Release 里有新标签。用的那边把标签和 SHA-256（在 `.sha256` 文件里）一起换掉。
+
+编译期间不要改 `.github/workflows/`，否则最后可能因为标签权限发布不了。仓库 60 天没有动静时 GitHub 会停掉 Watch CEF，要到 Actions 里重新打开。
+
+### 断了怎么接
 
 - 机器丢失、网络出错：在那次运行里点 **Re-run failed jobs**，从失败的那段重来，前面的不用重编。
-- 要改脚本才能修好：改完推送，重新运行 Build CEF，`resume_run` 填失败那次的 run id，`resume_part` 填最后一个 `cef-state-linuxarm64-<段号>` 的段号（如 `02`）。
+- 要改脚本才能修好：改完推送，重新运行 Build CEF，`resume_run` 填失败那次的 run id（网址末尾的数字），`resume_part` 填那次最后一个 `cef-state-linuxarm64-<段号>` 的段号（如 `02`）。
+- 改了补丁不能这样接，要从头运行（两个框留空）。
 - 中间产物只留 7 天，过期就得从头编。
 
-### 换版本
+### 补丁打不上怎么办
 
-**Watch CEF** 每天查一次官方稳定版，有新的就开 issue 提醒，不会自动编。要编就改 `CEF_VERSION`，推送，再运行 Build CEF。仓库 60 天没有动静时 GitHub 会停掉定时任务，要到 Actions 里重新打开。
+第一段十几分钟就会失败，报 `patches/<文件> does not apply`。打开这个版本的源码对照，网址是 `https://chromium.googlesource.com/chromium/src/+/<Chromium 版本>/<补丁里的文件路径>`：
+
+- 上游已经改成一样的效果：删掉这个补丁，以及 `check-patches.py` 里它那一条和上面表格里那一行。
+- 只是周围的代码变了：按新代码重做补丁，保留开头的说明。下载那一个文件，放在同样的相对路径下，用 `patch -N -p1 --fuzz=0 --dry-run -d <目录> < patches/<文件>` 试，通过再推送。
+
+然后重新运行 Build CEF。
+
+如果是最后报 `Not in libcef.so`：补丁打上了，但成品里的函数和判据对不上，多半是上游改了这个函数。看它现在的写法，改 `check-patches.py` 里对应的判据，再按「要改脚本才能修好」接着编；不要直接删掉检查。
 
 ## 许可
 

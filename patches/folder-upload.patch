@@ -1,0 +1,17 @@
+选文件夹上传时，不再多弹一次「将 N 个文件上传到此网站？」
+
+只改用户在系统对话框里亲手选了文件夹之后的那一步；选单个文件不受影响，网页也不能借此绕过选择。
+CEF 自己的补丁也改这个文件，两边互不冲突，先打后打都行。
+
+--- a/chrome/browser/file_select_helper.cc
++++ b/chrome/browser/file_select_helper.cc
+@@ -336,4 +336,9 @@
+         FileChooserFileInfo::NewNativeFile(native_file->Clone()));
+   }
++
++  if (dialog_type_ == ui::SelectFileDialog::SELECT_UPLOAD_FOLDER) {
++    PerformContentAnalysisIfNeeded(std::move(chooser_files));
++    return;
++  }
+ 
+   if (dialog_type_ == ui::SelectFileDialog::SELECT_UPLOAD_FOLDER) {
