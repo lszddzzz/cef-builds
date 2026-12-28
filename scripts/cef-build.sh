@@ -482,14 +482,17 @@ check_gn_args() {
 # Checks that the compile commands use Chromium's PGO profile, and mksnapshot
 # V8's: without its file, V8 builds the builtins as if there were none.
 check_profiles() {
-  local profile="v8/tools/builtins-pgo/profiles/x64.profile"
+  local profile="v8/tools/builtins-pgo/profiles/x64.profile" command="${RUNNER_TEMP:-/tmp}/mksnapshot-command.txt"
   if [[ "${CEF_PGO:-true}" != true ]]; then return; fi
   grep -rqsE --include='*.ninja' 'fprofile-use=[^ ]*\.profdata' "$OUT/obj/v8" ||
     fail "The compile commands do not use a PGO profile."
   echo "Configured: $(grep -rhosE --include='*.ninja' -m 1 'fprofile-use=[^ ]*\.profdata' "$OUT/obj/v8" | sort -u | head -n 1)"
   [[ -s "$SRC/$profile" ]] || fail "No $profile: V8's profiles were not downloaded."
-  grep -rqsF --include='*.ninja' "$profile" "$OUT/obj/v8" || fail "mksnapshot does not use $profile."
-  echo "Configured: $profile"
+  # Asked of ninja: GN writes the commands of actions into toolchain.ninja.
+  "$NINJA" -C "$OUT" -t commands -s gen/v8/embedded.S > "$command"
+  grep -qE -- "--turbo-profiling-input [^ ]*/$profile( |\$)" "$command" ||
+    fail "mksnapshot does not use $profile: $(cut -c1-1500 "$command")"
+  echo "Configured: mksnapshot --turbo-profiling-input $profile"
 }
 
 # Checks that the CODEC_SOURCES were compiled. Their objects are the proof that
