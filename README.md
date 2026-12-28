@@ -34,21 +34,26 @@ gh attestation verify cef_binary_*_minimal.tar.bz2 --repo lszddzzz/cef-builds
 | [`bt709.patch`](patches/bt709.patch) | 硬件解码的 BT.709 视频颜色正确，不再按 BT.601 显示 |
 | [`folder-upload.patch`](patches/folder-upload.patch) | 选文件夹上传时，不再多弹一次确认框 |
 
-编译前打在 Chromium 源码根上，上下文对不上就立刻失败。打包后再从成品的 `libcef.so` 里反查两个函数实际调用了什么（[`scripts/check-patches.py`](scripts/check-patches.py)），补丁没进去就不发布。
+编译前打在 Chromium 源码根上，上下文对不上就立刻失败。打包时核对源码里的补丁还在，再从成品的 `libcef.so` 里反查两个函数实际调用了什么（[`scripts/check-patches.py`](scripts/check-patches.py)），看到没打补丁的写法就不发布。ThinLTO 会跨文件内联，函数或调用可能查不到，这时只记一行，以源码为准。
 
 加补丁：放进 `patches/`（第一行写作用，会出现在 Release 说明里），在 `check-patches.py` 的 `CHECKS` 里加一条判据，`REVISION` 加一。
 
 ## 编译参数
 
-以 CEF 官方 linuxarm64 的参数为准（`is_official_build=true use_sysroot=true is_cfi=false use_thin_lto=false chrome_pgo_phase=0`），改动只有：
+以 CEF 官方 linuxarm64 的参数为准（`is_official_build=true use_sysroot=true is_cfi=false use_thin_lto=false chrome_pgo_phase=0`），改动有：
 
 | 参数 | 说明 |
 | --- | --- |
 | `proprietary_codecs=true ffmpeg_branding=Chrome` | H.264、AAC 软件解码 |
 | `use_vaapi=true` | VA-API 硬件解码，Chromium 在 Linux arm64 上本来就开，这里写明 |
 | `enable_platform_hevc=true enable_hevc_parser_and_hw_decoder=true` | HEVC 平台解码。只有硬件解码，没有软件解码 |
+| `use_thin_lto=true` | 链接时跨文件优化。`-p2` 起 |
+| `chrome_pgo_phase=2` | 按 Chromium 的 PGO 配置优化。`-p2` 起 |
+| `v8_enable_builtins_optimization=true` | 按 V8 的配置优化它的内建函数。`-p2` 起 |
 | `symbol_level=0` | 官方是 1；不要调试信息，每段之间搬运的东西小很多 |
 | `treat_warnings_as_errors=false` | 不让一条警告浪费一天 |
+
+其他优化参数没有动，目标指令集仍是通用的 ARMv8-A。Chromium 自己的 Linux arm64 官方构建也默认打开 PGO 和 ThinLTO。没有专给 Linux arm64 的 PGO 配置，所有 Linux 架构都用在 x64 上录的那一份（`chrome/build/linux.pgo.txt`）；对不上的函数只是得不到这项优化，不影响正确。V8 的配置也是 x64 的，V8 的编译脚本写明可以用于 arm64。
 
 16K 页：Chromium 在 Linux arm64 上运行时才取页大小，动态库按 64K 对齐，4K、16K、64K 页的内核都能加载。
 
@@ -65,8 +70,8 @@ Actions → **Build CEF** → Run workflow，几个输入框都留空就行。�
 
 多久：
 
-- 从零开始：上次 3 段、14 小时。
-- 同一分支（版本号倒数第二段相同，如 `8127`）、编译器没换：复用上次的编译产物（保留 90 天），只重编变了的部分，会快很多。要强制从头编就勾 `clean`。
+- 从零开始：不开 PGO 和 ThinLTO 时 3 段、14 小时；打开后预计更久。
+- 同一分支（版本号倒数第二段相同，如 `8127`）、编译器没换：复用上次的编译产物（保留 90 天），只重编变了的部分，会快很多。改了 PGO、ThinLTO 这类参数，等于几乎全部重编。要强制从头编就勾 `clean`。
 
 ## 升级 CEF
 
